@@ -134,6 +134,14 @@ def run_corpus(cases: list[Case], submit: SubmitFn) -> list[Outcome]:
         if reply.transport_error:
             out.detail += " Run stopped: later cases were not sent."
             return outcomes
+        if c.expect == "accept-then-reject" and out.verdict != "ok":
+            # A valid grant was refused after the control was accepted: the
+            # target changed under us (rate limit, revoked key). Every later
+            # refusal would read as "ok", so stop instead of trusting them.
+            out.detail = ("a valid grant was refused after the control was accepted; "
+                          "later refusals cannot be trusted. Run stopped: later cases were "
+                          "not sent. " + out.detail)
+            return outcomes
     return outcomes
 
 

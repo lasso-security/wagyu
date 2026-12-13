@@ -213,7 +213,7 @@ def test_metadata_and_jwks(lab_as):
 @pytest.mark.parametrize("claim,value", [
     ("exp", float("inf")), ("exp", float("nan")), ("nbf", float("-inf")),
     ("nbf", float("nan")), ("iat", float("nan")), ("iat", float("inf")),
-    ("iat", "yesterday"), ("iat", True)])
+    ("iat", "yesterday"), ("iat", True), ("exp", 10 ** 400), ("nbf", -10 ** 400)])
 def test_non_finite_or_non_numeric_times_rejected(lab_as, mint, claim, value):
     st_, body = lab_as().token(form(mint(**{claim: value})))
     assert st_ == 400 and body["error"] == "invalid_grant", (claim, value)

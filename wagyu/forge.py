@@ -71,8 +71,13 @@ class Signer:
         # cannot leave a half-written key behind.
         fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", dir=str(p.parent or "."))
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as f:
+            try:
+                f = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with f:
+                os.fchmod(f.fileno(), 0o600)
                 f.write(pem)
                 f.flush()
                 os.fsync(f.fileno())

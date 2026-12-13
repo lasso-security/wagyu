@@ -164,8 +164,8 @@ you're probably not talking to the server you think you are.
 | `inconclusive` | Can't tell from outside, for example an opaque token |
 | `CONTROL-FAIL` | The valid grant was rejected. Run stopped |
 
-**Exit codes:** `0` clean, `1` at least one `BUG`, `CONTROL-FAIL` or passive
-`fail`, `2` refused before scanning.
+**Exit codes:** `0` clean, `1` at least one `BUG`, `CONTROL-FAIL`, passive
+`fail` or scanner error, or an interrupted run, `2` refused before scanning.
 
 ## Check catalog
 

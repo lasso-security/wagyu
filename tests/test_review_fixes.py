@@ -58,13 +58,21 @@ def test_refused_replay_setup_never_yields_ok_replay():
             return runner.Reply(True, "HTTP 200", 200, {"access_token": "opaque"})
         return runner.Reply(False, "HTTP 400")
 
+    sent = []
+
+    def recording(c):
+        sent.append(c.name)
+        return submit(c)
+
     out = runner.run_corpus([
         _case("ctrl", "accept", "CTRL"),
         _case("C5-replay-1", "accept-then-reject", "C5", replay_partner="C5-replay-2"),
         _case("C5-replay-2", "reject", "C5", replay_partner="C5-replay-1"),
-    ], submit)
-    by = {o.case: o.verdict for o in out}
-    assert by["C5-replay-1"] == "inconclusive" and by["C5-replay-2"] == "inconclusive"
+        _case("later", "reject"),
+    ], recording)
+    # A valid grant refused mid-run: nothing after it is sent or trusted.
+    assert sent == ["ctrl", "C5-replay-1"]
+    assert [o.verdict for o in out] == ["ok", "inconclusive"] and runner.stopped_early(out)
 
 
 def test_accepted_replay_setup_keeps_ok_on_refused_replay():
@@ -202,7 +210,7 @@ def test_connection_is_pinned_to_the_checked_address(monkeypatch):
     seen = {}
 
     def connect(self):
-        seen["ip"] = self._pinned_ip
+        seen["ip"] = self._pinned_ips[0]
         raise OSError("stop")
 
     monkeypatch.setattr(netguard._PinnedHTTPConnection, "connect", connect)
@@ -517,3 +525,80 @@ def test_c8_accepting_either_grant_is_a_bug():
     out = _c8_pair(ok, ok)
     assert out[forge.C8_UNKNOWN_ISSUER].verdict == "BUG"
     assert out[forge.C8_BAD_SIGNATURE].verdict == "BUG"
+
+
+
+# ---- third review round -------------------------------------------------------
+
+def test_only_empty_string_is_rejected(capsys):
+    assert cli.main(["--no-banner", "forge", "--only", ""]) == 2
+
+
+def test_passive_scanner_error_exits_nonzero(monkeypatch, capsys):
+    r = _res()
+    r.add(Finding("C10", "discovery unreachable", "info", "error", "nothing found"))
+    monkeypatch.setattr(cli.passive_mod, "scan", lambda *a, **k: r)
+    assert cli.main(["--no-banner", "passive", "https://mcp.example/mcp"]) == 1
+
+
+def test_failed_chmod_keeps_the_old_key(tmp_path, monkeypatch):
+    p = tmp_path / "k.pem"
+    forge.Signer.generate().save(p)
+    before = p.read_bytes()
+
+    def boom(fd, mode):
+        raise PermissionError("no chmod")
+
+    monkeypatch.setattr(forge.os, "fchmod", boom)
+    with pytest.raises(PermissionError):
+        forge.Signer.generate().save(p)
+    assert p.read_bytes() == before
+    assert [x.name for x in tmp_path.iterdir() if x.name.startswith(".k.pem.")] == []
+
+
+def test_next_approved_address_is_tried():
+    import socket
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    try:
+        # ::1 has nothing listening on this port; 127.0.0.1 does.
+        s = netguard._connect_any(["::1", "127.0.0.1"], srv.getsockname()[1], 2, None,
+                                  time.monotonic() + 5)
+        assert s.getpeername()[0] == "127.0.0.1"
+        s.close()
+    finally:
+        srv.close()
+
+
+def test_slow_headers_hit_the_total_time_budget():
+    import socket
+    import threading
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    stop = threading.Event()
+
+    def trickle():
+        conn, _ = srv.accept()
+        conn.recv(4096)
+        for ch in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 1000:
+            if stop.is_set():
+                break
+            try:
+                conn.sendall(bytes([ch]))
+            except OSError:
+                break
+            time.sleep(0.2)
+        conn.close()
+
+    threading.Thread(target=trickle, daemon=True).start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(netguard.FetchTimeout):
+            netguard.guarded_get(f"http://127.0.0.1:{srv.getsockname()[1]}/", allow_private=True,
+                                 headers={}, timeout=1, max_bytes=1000, total_timeout=1.5)
+    finally:
+        stop.set()
+        srv.close()
+    assert time.monotonic() - start < 4

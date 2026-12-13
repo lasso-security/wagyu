@@ -23,6 +23,7 @@ import ipaddress
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -193,63 +194,119 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _Deadline:
+    """Shuts the socket down when the total time budget runs out. A socket
+    timeout only bounds each read, so a server trickling the status line or
+    headers byte by byte could otherwise hold the fetch open far longer."""
+
+    def __init__(self, deadline: Optional[float]):
+        self.deadline = deadline
+        self.fired = False
+        self._timers: list[threading.Timer] = []
+
+    def arm(self, sock) -> None:
+        if self.deadline is None:
+            return
+
+        def fire():
+            self.fired = True
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        t = threading.Timer(max(0.0, self.deadline - time.monotonic()), fire)
+        t.daemon = True
+        t.start()
+        self._timers.append(t)
+
+    def cancel(self) -> None:
+        for t in self._timers:
+            t.cancel()
+
+
+def _connect_any(addrs: list[str], port: int, timeout, source, deadline: Optional[float]):
+    """Try each approved address in turn (no new DNS lookup) until one connects."""
+    last: Optional[OSError] = None
+    for ip in addrs:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        try:
+            return socket.create_connection((ip, port), timeout, source)
+        except OSError as e:
+            last = e
+    raise last or OSError("no approved address could be reached in time")
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """Connects to a pre-approved address instead of resolving the host again."""
 
-    def __init__(self, *args, pinned_ip: Optional[str] = None, **kw):
+    def __init__(self, *args, pinned_ips: Optional[list[str]] = None,
+                 watch: Optional[_Deadline] = None, **kw):
         super().__init__(*args, **kw)
-        self._pinned_ip = pinned_ip
+        self._pinned_ips = pinned_ips
+        self._watch = watch or _Deadline(None)
+
+    def _raw_connect(self):
+        if not self._pinned_ips:
+            return socket.create_connection((self.host, self.port), self.timeout,
+                                            self.source_address)
+        return _connect_any(self._pinned_ips, self.port, self.timeout, self.source_address,
+                            self._watch.deadline)
 
     def connect(self):
-        if self._pinned_ip is None:
-            return super().connect()
-        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout,
-                                             self.source_address)
+        self.sock = self._raw_connect()
+        self._watch.arm(self.sock)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """Like _PinnedHTTPConnection; TLS SNI and certificate checks use the real hostname."""
 
-    def __init__(self, *args, pinned_ip: Optional[str] = None, **kw):
+    def __init__(self, *args, pinned_ips: Optional[list[str]] = None,
+                 watch: Optional[_Deadline] = None, **kw):
         super().__init__(*args, **kw)
-        self._pinned_ip = pinned_ip
+        self._pinned_ips = pinned_ips
+        self._watch = watch or _Deadline(None)
+
+    _raw_connect = _PinnedHTTPConnection._raw_connect
 
     def connect(self):
-        if self._pinned_ip is None:
-            return super().connect()
-        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout,
-                                        self.source_address)
+        sock = self._raw_connect()
+        self._watch.arm(sock)   # the TLS handshake counts against the budget too
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
-    def __init__(self, pinned_ip: Optional[str]):
+    def __init__(self, pinned_ips: Optional[list[str]], watch: Optional[_Deadline]):
         super().__init__()
-        self._pinned_ip = pinned_ip
+        self._kw = {"pinned_ips": pinned_ips, "watch": watch}
 
     def http_open(self, req):
-        return self.do_open(functools.partial(_PinnedHTTPConnection, pinned_ip=self._pinned_ip), req)
+        return self.do_open(functools.partial(_PinnedHTTPConnection, **self._kw), req)
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, context: ssl.SSLContext, pinned_ip: Optional[str]):
+    def __init__(self, context: ssl.SSLContext, pinned_ips: Optional[list[str]],
+                 watch: Optional[_Deadline]):
         super().__init__(context=context)
         self._ctx = context
-        self._pinned_ip = pinned_ip
+        self._kw = {"pinned_ips": pinned_ips, "watch": watch}
 
     def https_open(self, req):
-        return self.do_open(functools.partial(_PinnedHTTPSConnection, pinned_ip=self._pinned_ip),
+        return self.do_open(functools.partial(_PinnedHTTPSConnection, **self._kw),
                             req, context=self._ctx)
 
 
 def build_no_redirect_opener(context: ssl.SSLContext | None = None, *,
-                             pinned_ip: Optional[str] = None) -> urllib.request.OpenerDirector:
+                             pinned_ips: Optional[list[str]] = None,
+                             watch: Optional[_Deadline] = None) -> urllib.request.OpenerDirector:
     """An opener with HTTP/HTTPS only (no file:, ftp:, data:, env proxies) that
-    never follows redirects. With pinned_ip, every connection goes to that
-    address and the hostname is not resolved again."""
+    never follows redirects. With pinned_ips, connections go only to those
+    addresses (tried in order) and the hostname is not resolved again. With
+    watch, the socket is shut down when its deadline passes."""
     op = urllib.request.OpenerDirector()
-    for h in (_PinnedHTTPHandler(pinned_ip),
-              _PinnedHTTPSHandler(context or ssl.create_default_context(), pinned_ip),
+    for h in (_PinnedHTTPHandler(pinned_ips, watch),
+              _PinnedHTTPSHandler(context or ssl.create_default_context(), pinned_ips, watch),
               _NoRedirect(),
               urllib.request.HTTPDefaultErrorHandler(),
               urllib.request.HTTPErrorProcessor()):
@@ -295,18 +352,30 @@ def guarded_get(url: str, *, allow_private: bool, headers: dict[str, str],
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise FetchTimeout("fetch exceeded the time budget")
-        opener = build_no_redirect_opener(pinned_ip=addrs[0] if addrs else None)
+        watch = _Deadline(deadline)
+        opener = build_no_redirect_opener(pinned_ips=addrs or None, watch=watch)
         req = urllib.request.Request(cur, headers=headers)
         try:
-            with opener.open(req, timeout=min(timeout, remaining)) as resp:
-                status, hdrs = resp.status, resp.headers
-                body = _read_capped(resp, max_bytes, deadline)
-        except urllib.error.HTTPError as e:
             try:
-                status, hdrs = e.code, e.headers
-                body = _read_capped(e, max_bytes, deadline)
-            finally:
-                e.close()
+                with opener.open(req, timeout=min(timeout, remaining)) as resp:
+                    status, hdrs = resp.status, resp.headers
+                    body = _read_capped(resp, max_bytes, deadline)
+            except urllib.error.HTTPError as e:
+                try:
+                    status, hdrs = e.code, e.headers
+                    body = _read_capped(e, max_bytes, deadline)
+                finally:
+                    e.close()
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            if watch.fired and not isinstance(e, Blocked):
+                raise FetchTimeout("fetch exceeded the time budget") from e
+            raise
+        finally:
+            watch.cancel()
+        if watch.fired:
+            # The shutdown can look like a normal end of body; never return a
+            # partial body as complete.
+            raise FetchTimeout("fetch exceeded the time budget")
         # Repeated headers (several WWW-Authenticate challenges) are joined
         # with ", " (RFC 9110 5.3) so no value is lost to the last one.
         hmap: dict[str, str] = {}

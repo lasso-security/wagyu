@@ -33,8 +33,9 @@ def _cmd_passive(args: argparse.Namespace) -> int:
         print(f"wagyu: refused: {e}", file=sys.stderr)
         return 2
     print(report_mod.to_json(res) if args.json else report_mod.to_text(res))
-    # Exit non-zero if any hard failure, so it is usable in a pipeline.
-    return 1 if any(f.status == "fail" for f in res.findings) else 0
+    # Exit non-zero on a hard failure or a scanner error (an incomplete scan is
+    # not a clean one), so it is usable in a pipeline.
+    return 1 if any(f.status in ("fail", "error") for f in res.findings) else 0
 
 
 def _signer(args: argparse.Namespace):
@@ -69,7 +70,7 @@ def _corpus(args: argparse.Namespace):
     signer, cases = forge_mod.build_corpus(
         args.issuer, args.audience, subject=args.subject, signer=_signer(args),
         lifetime=args.lifetime, peer=peer, peer_issuer=peer_issuer, victim_subject=victim)
-    if getattr(args, "only", None):
+    if getattr(args, "only", None) is not None:
         wanted = {x.strip().upper() for x in args.only.split(",") if x.strip()}
         available = {c.check_id for c in cases} - {"CTRL"}
         unknown = sorted(wanted - available)
@@ -171,7 +172,7 @@ practice first:
   wagyu-lab                                         start the vulnerable lab on 127.0.0.1:8765
 
 exit codes:
-  0  clean    1  a BUG, CONTROL-FAIL, passive fail or interrupted run    2  refused before scanning
+  0  clean    1  a BUG, CONTROL-FAIL, passive fail or error, or interrupted run    2  refused before scanning
 
 Run 'wagyu <command> -h' for the options of one command.
 Use active mode only on systems you own or are authorized to test.
