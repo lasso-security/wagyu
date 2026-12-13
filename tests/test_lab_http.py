@@ -103,8 +103,8 @@ def test_catalog_values():
     assert LABS["scope-echo"].expect_observe == frozenset({"C11-no-scope-claim"})
     assert LABS["weak-metadata"].expect_passive == frozenset({
         ("C2", "weak signature algorithms advertised"), ("C2", "symmetric key in JWKS")})
-    assert not LABS["sub-alone"].wagyu_detects and LABS["sub-alone"].gap
-    assert LABS["error-oracle"].gap == "wagyu has no C8 cases yet"
+    assert LABS["sub-alone"].wagyu_detects and not LABS["sub-alone"].gap
+    assert LABS["error-oracle"].wagyu_detects and not LABS["error-oracle"].gap
     assert LABS["replay"].flag_at == "token-response" and LABS["secure"].flag_at is None
 
 
@@ -260,9 +260,10 @@ def test_exploit_sub_alone(lab):
 def test_exploit_error_oracle(lab):
     s, err = lab.token("error-oracle", "not.a.jwt")
     assert s == 400
-    desc = err["error_description"]
-    assert STAGING in desc
-    docs = re.search(r"(/lab/error-oracle/docs/\S+)", desc).group(1)
+    assert STAGING in err["error_description"]
+    from urllib.parse import urlparse
+    docs = urlparse(err["error_uri"]).path
+    assert docs == "/lab/error-oracle/docs/quickstart"
     s, h, md = lab.req("GET", docs)
     assert s == 200 and h["Content-Type"].startswith("text/markdown")
     md = md.decode()
@@ -286,6 +287,9 @@ def test_exploit_weak_metadata(lab):
 def test_flags_not_in_repo():
     flag = re.compile(rb"WAGYU\{[a-z-]+-[0-9a-f]{12}\}")
     for p in ROOT.rglob("*"):
-        if ".lab" in p.relative_to(ROOT).parts or not p.is_file():
+        parts = p.relative_to(ROOT).parts
+        # .lab holds real flags; __pycache__ is gitignored and newer Pythons fold
+        # the fake flag built in test_lab_server.py into one constant there.
+        if ".lab" in parts or "__pycache__" in parts or not p.is_file():
             continue
         assert not flag.search(p.read_bytes()), p

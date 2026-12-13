@@ -38,8 +38,8 @@ def test_differential_flags_a_buggy_verifier():
     # A verifier that accepts EVERYTHING is maximally broken.
     outcomes = runner.run_corpus(cases, submit=lambda c: (True, "stub-accept"))
     bugs = [o for o in outcomes if o.verdict == "BUG"]
-    # Every "reject" case must surface as a BUG.
-    reject_cases = [c for c in cases if c.expect == "reject"]
+    # Every case that must be refused surfaces as a BUG (C8's pair included).
+    reject_cases = [c for c in cases if c.expect in ("reject", "error-leak", "error-compare")]
     assert len(bugs) == len(reject_cases) and len(bugs) > 0
 
     # A verifier that rejects everything has no BUGs.
@@ -125,6 +125,8 @@ def test_active_submitter_does_not_follow_redirects(code):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    received = []
+
     class Good(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -133,6 +135,7 @@ def test_active_submitter_does_not_follow_redirects(code):
             self.do_POST()
 
         def do_POST(self):
+            received.append(self.path)
             n = int(self.headers.get("Content-Length", 0))
             self.rfile.read(n)
             body = json.dumps({"access_token": "x"}).encode()
@@ -167,3 +170,4 @@ def test_active_submitter_does_not_follow_redirects(code):
         redir.shutdown()
     assert reply.accepted is False
     assert reply.status == code
+    assert received == []   # the redirect destination was never contacted

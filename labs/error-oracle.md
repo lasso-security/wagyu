@@ -36,4 +36,9 @@ Return a generic `error_description` to unauthenticated presenters (who must act
 
 ## How wagyu sees it
 
-Check C8 (error oracle). wagyu has no C8 cases yet, so it does not detect this lab. This is recorded as a gap (`wagyu_detects=False`) and as a target for a future check: compare error text for trusted versus untrusted issuers.
+Check C8 (error oracle). wagyu reads the errors the way a stranger would, with two grants:
+
+- `C8-unknown-issuer` comes from an issuer nobody registered. If the error names an issuer the target trusts, wagyu reports a BUG and prints any `error_uri` it was given. The draft does not forbid this, so it is a spec gap, but handing the whole trust list to a stranger is the first step of this lab's attack chain.
+- `C8-bad-signature` comes from the trusted issuer with the wrong key. If its error differs from the unknown issuer's, a stranger can test which issuers are trusted. The draft accepts that trade-off, so wagyu records it as `observe`, not a BUG.
+
+wagyu stops at the error. Following the link to the published staging key is left to you.

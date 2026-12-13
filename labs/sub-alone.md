@@ -30,4 +30,13 @@ Key all agent records and policy on the pair (registration or issuer, `sub`). Lo
 
 ## How wagyu sees it
 
-Check C4 (sub-alone keying). wagyu does not detect this lab. Its C4 case presents an unregistered issuer, and to exploit this flaw an attacker needs a second trusted platform, which wagyu cannot present on its own. This is a documented gap, recorded in the lab's catalog entry as `wagyu_detects=False`, and is why the lab is a training target and not only a calibration one.
+Check C4 (sub-alone keying). wagyu detects this lab when you give it the second platform's key. It signs two grants as that platform: one for an agent id nobody owns, which shows what the platform's own agents get, and one for `admin-bot`'s id. Neither grant asserts a scope. If the second grant gets scopes the first did not, the permissions came from the `sub` alone, and wagyu reports `C4-cross-platform-sub` as a BUG:
+
+```bash
+wagyu active http://127.0.0.1:8765/lab/sub-alone/token \
+  --key .lab/platform.pem --audience http://127.0.0.1:8765/lab/sub-alone \
+  --peer-key .lab/evil-platform.pem --peer-issuer https://evil-platform.example \
+  --victim-subject wimse://platform.example/org/acme/agent/admin-bot --only C4
+```
+
+The `secure` lab trusts the same second platform and keys policy correctly, so the same command against it reports no BUG.

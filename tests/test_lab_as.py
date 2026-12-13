@@ -161,10 +161,10 @@ def test_no_scope_claim_uses_policy(lab_as, mint):
 def test_error_oracle(lab_as, mint):
     bad = mint(aud="https://elsewhere")
     s, body = lab_as().token(form(bad))
-    assert s == 400 and body["error_description"] == "grant rejected"
+    assert s == 400 and body["error_description"] == "grant rejected" and "error_uri" not in body
     s, body = lab_as({"error_oracle"}).token(form(bad))
-    assert PLATFORM in body["error_description"] and "docs/quickstart" in body["error_description"]
-    assert "/lab/t/docs/quickstart" in body["error_description"]
+    assert PLATFORM in body["error_description"] and "aud" in body["error_description"]
+    assert body["error_uri"].endswith("/lab/t/docs/quickstart")
 
 
 def test_no_aud(lab_as, mint):

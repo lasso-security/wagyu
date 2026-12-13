@@ -44,16 +44,50 @@ def _signer(args: argparse.Namespace):
     return None
 
 
+def _peer(args: argparse.Namespace):
+    """The second platform for the cross-platform C4 test, or (None, None, None)."""
+    from . import forge as forge_mod
+    names = ("peer_key", "peer_issuer", "victim_subject")
+    given = [getattr(args, n, None) for n in names]
+    if not any(given):
+        return None, None, None
+    if not all(given):
+        raise _BadOnly("--peer-key, --peer-issuer and --victim-subject go together "
+                       "(the second platform's key, its issuer, and the agent id to claim)")
+    try:
+        peer = forge_mod.Signer.load(args.peer_key, args.peer_kid)
+    except (OSError, ValueError, TypeError) as e:
+        raise _BadOnly(f"--peer-key: cannot load {args.peer_key}: {e}") from None
+    if args.peer_issuer == args.issuer:
+        raise _BadOnly("--peer-issuer must differ from --issuer: the test needs two platforms")
+    return peer, args.peer_issuer, args.victim_subject
+
+
 def _corpus(args: argparse.Namespace):
     from . import forge as forge_mod
+    peer, peer_issuer, victim = _peer(args)
     signer, cases = forge_mod.build_corpus(
         args.issuer, args.audience, subject=args.subject, signer=_signer(args),
-        lifetime=args.lifetime)
+        lifetime=args.lifetime, peer=peer, peer_issuer=peer_issuer, victim_subject=victim)
     if getattr(args, "only", None):
-        wanted = {x.strip().upper() for x in args.only.split(",")}
+        wanted = {x.strip().upper() for x in args.only.split(",") if x.strip()}
+        available = {c.check_id for c in cases} - {"CTRL"}
+        unknown = sorted(wanted - available)
+        if not wanted or unknown:
+            # Otherwise only the control would run and the scan would look clean.
+            raise _BadOnly(f"--only: no active cases for {unknown or args.only!r}. "
+                           f"Active mode covers: {', '.join(sorted(available, key=_check_order))}")
         # The control always runs: without it no verdict can be trusted.
         cases = [c for c in cases if c.check_id in wanted or c.check_id == "CTRL"]
     return signer, cases
+
+
+class _BadOnly(ValueError):
+    pass
+
+
+def _check_order(cid: str):
+    return (len(cid), cid)
 
 
 def _cmd_keygen(args: argparse.Namespace) -> int:
@@ -66,7 +100,11 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
 
 def _cmd_forge(args: argparse.Namespace) -> int:
     from . import forge as forge_mod
-    signer, cases = _corpus(args)
+    try:
+        signer, cases = _corpus(args)
+    except _BadOnly as e:
+        print(f"wagyu: {e}", file=sys.stderr)
+        return 2
     print(forge_mod.corpus_to_json(signer, cases))
     return 0
 
@@ -82,11 +120,16 @@ def _cmd_active(args: argparse.Namespace) -> int:
     except runner.NotAuthorized as e:
         print(f"wagyu: {e}", file=sys.stderr)
         return 2
-    _, cases = _corpus(args)
+    try:
+        _, cases = _corpus(args)
+    except _BadOnly as e:
+        print(f"wagyu: {e}", file=sys.stderr)
+        return 2
     outcomes = runner.run_corpus(cases, submit)
     print(runner.to_json(outcomes) if args.json else runner.summarize(outcomes))
     bad = any(o.verdict in ("BUG", "CONTROL-FAIL") for o in outcomes)
-    return 1 if bad else 0
+    # A run cut short by a transport error is not a clean result.
+    return 1 if bad or runner.stopped_early(outcomes) else 0
 
 
 def _cmd_checklist(_args: argparse.Namespace) -> int:
@@ -105,6 +148,12 @@ def _grant_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--subject", default=DEFAULT_SUBJECT, help="sub to mint under")
     p.add_argument("--lifetime", type=int, default=45, help="grant lifetime in seconds (default 45)")
     p.add_argument("--only", help="comma-separated check ids to run, e.g. C11 (the control always runs)")
+    g = p.add_argument_group("second platform (cross-platform C4 test)")
+    g.add_argument("--peer-key", metavar="PEM", help="private key of a second platform the target also trusts")
+    g.add_argument("--peer-issuer", metavar="URL", help="that platform's issuer")
+    g.add_argument("--peer-kid", metavar="KID", default="wagyu-1", help="kid for its grants (default wagyu-1)")
+    g.add_argument("--victim-subject", metavar="SUB",
+                   help="a privileged agent id of the first platform, to claim from the second")
 
 
 _LAB = "http://127.0.0.1:8765/lab"
@@ -122,7 +171,7 @@ practice first:
   wagyu-lab                                         start the vulnerable lab on 127.0.0.1:8765
 
 exit codes:
-  0  clean    1  a BUG, CONTROL-FAIL or passive fail    2  refused before scanning
+  0  clean    1  a BUG, CONTROL-FAIL, passive fail or interrupted run    2  refused before scanning
 
 Run 'wagyu <command> -h' for the options of one command.
 Use active mode only on systems you own or are authorized to test.
@@ -146,9 +195,17 @@ examples:
       --key .keys/wagyu-key.pem --issuer https://platform.example \\
       --audience https://as.example.com \\
       --authorize as.example.com=I-HAVE-AUTHORIZATION
+  wagyu active {_LAB}/sub-alone/token \\
+      --key .lab/platform.pem --audience {_LAB}/sub-alone \\
+      --peer-key .lab/evil-platform.pem --peer-issuer https://evil-platform.example \\
+      --victim-subject wimse://platform.example/org/acme/agent/admin-bot --only C4
 
 Loopback targets only, unless --authorize names the host. wagyu sends one valid
 grant first and stops (CONTROL-FAIL) if the server rejects it.
+
+With a second platform the target also trusts (--peer-*), wagyu claims a
+privileged agent id from that platform and reports a BUG if the grant picks up
+permissions the second platform's own agents do not get (C4).
 """
 
 _KEYGEN_EPILOG = """\
@@ -230,7 +287,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pa = sub.add_parser("active", prog="wagyu active", parents=[common], formatter_class=fmt, epilog=_ACTIVE_EPILOG,
                         help="send hostile grants and report what gets through (gated)",
-                        description="Send 26 hostile grants to a token endpoint and report every "
+                        description="Send 28 hostile grants to a token endpoint and report every "
                                     "one the server wrongly accepts.")
     pa.add_argument("token_endpoint", help="the AS token endpoint URL")
     _grant_args(pa)

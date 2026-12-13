@@ -23,7 +23,7 @@ now live in one place: the authorization server that accepts the grant.
 wagyu tests that server.
 
 - **Passive mode** reads public metadata only. Safe to run against anything.
-- **Active mode** sends 26 hostile grants and reports every one that gets through.
+- **Active mode** sends 28 hostile grants and reports every one that gets through.
 - **wagyu-lab** is a deliberately vulnerable server to practice on.
 
 <p align="center">
@@ -149,6 +149,7 @@ wagyu active <token-endpoint> \
 | `--subject` | Agent identity to sign as. |
 | `--lifetime` | Grant lifetime in seconds. Default: 45. |
 | `--only` | Run only some checks, for example `C11`. |
+| `--peer-key`, `--peer-issuer`, `--victim-subject` | A second platform the target also trusts, and a privileged agent id of the first. Adds the cross-platform C4 test. `--peer-kid` sets its key id. |
 | `--authorize` | `<host>=I-HAVE-AUTHORIZATION`. Required for any host that isn't loopback. |
 | `--json` | JSON output. |
 
@@ -206,8 +207,8 @@ wagyu-lab check <lab> <flag>    # submit a flag
 | `header-key` | Trusts a key embedded in the grant | C2 | Yes |
 | `lenient-typ` | Accepts any `typ` | C1 | Yes |
 | `weak-metadata` | Advertises weak algorithms and a shared-secret key | C2 | Yes (passive) |
-| `sub-alone` | One platform can act as another's agent | C4 | Not yet |
-| `error-oracle` | An error message leaks a hidden issuer | C8 | Not yet |
+| `sub-alone` | One platform can act as another's agent | C4 | Yes (with `--peer-key`) |
+| `error-oracle` | An error message leaks a hidden issuer | C8 | Yes |
 
 Scan any lab with:
 
@@ -216,6 +217,9 @@ wagyu passive http://127.0.0.1:8765/lab/<name>/mcp --allow-private
 wagyu active  http://127.0.0.1:8765/lab/<name>/token \
   --key .lab/platform.pem --audience http://127.0.0.1:8765/lab/<name>
 ```
+
+For `sub-alone`, add the lab's second platform to run the C4 test:
+`--peer-key .lab/evil-platform.pem --peer-issuer https://evil-platform.example --victim-subject wimse://platform.example/org/acme/agent/admin-bot`.
 
 Use `127.0.0.1`, not `localhost`, so resource URLs match. The lab only listens
 on loopback. Never deploy it. Hints and fixes for every lab are in

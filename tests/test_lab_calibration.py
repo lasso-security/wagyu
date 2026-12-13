@@ -10,7 +10,8 @@ import pytest
 from wagyu.forge import build_corpus
 from wagyu.passive import scan
 from wagyu.runner import http_submitter, run_corpus
-from wagyu_lab.labs import LABS, PLATFORM
+from wagyu_lab.as_core import ADMIN_BOT
+from wagyu_lab.labs import EVIL_PLATFORM, LABS, PEER_LABS, PLATFORM
 from wagyu_lab.server import base_url, make_server
 from wagyu_lab.state import LabState
 
@@ -39,8 +40,12 @@ def lab_server(tmp_path_factory):
 
 def run_active(lab_server, name):
     issuer = f"{lab_server.base}/lab/{name}"
+    peer = {}
+    if name in PEER_LABS:  # labs that also trust a second platform
+        peer = dict(peer=lab_server.state.evil_platform, peer_issuer=EVIL_PLATFORM,
+                    victim_subject=ADMIN_BOT)
     _, cases = build_corpus(issuer=PLATFORM, audience=issuer, subject=SUBJECT,
-                            signer=lab_server.state.platform)
+                            signer=lab_server.state.platform, **peer)
     outcomes = run_corpus(cases, http_submitter(f"{issuer}/token"))
     bugs = {o.case for o in outcomes if o.verdict == "BUG"}
     observed = {o.case for o in outcomes if o.verdict == "observe"}
@@ -51,6 +56,9 @@ def run_active(lab_server, name):
 
 def run_passive(lab_server, name):
     res = scan(f"{lab_server.base}/lab/{name}/mcp", allow_private=True)
+    errors = [(f.check_id, f.title, f.detail) for f in res.findings if f.status == "error"]
+    # A failed discovery must not pass for a clean scan of the secure baseline.
+    assert not errors, f"{name}: passive scan could not complete: {errors}"
     return {(f.check_id, f.title) for f in res.findings if f.status in ("fail", "warn")}
 
 
@@ -65,8 +73,8 @@ def test_wagyu_matches_lab_contract(lab_server, name):
 
 
 def test_undetected_labs_stay_undetected(lab_server):
-    # When wagyu learns C4-with-a-second-platform or C8, this fails on purpose:
-    # update the lab's expectations and flip wagyu_detects.
+    # Every lab is detected today. A lab added with wagyu_detects=False must
+    # really go undetected; when wagyu learns it, this fails on purpose.
     for lab in LABS.values():
         if not lab.wagyu_detects:
             bugs, _, _ = run_active(lab_server, lab.name)

@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,9 +66,23 @@ class Signer:
         pem = self.key.private_bytes(serialization.Encoding.PEM,
                                      serialization.PrivateFormat.PKCS8,
                                      serialization.NoEncryption())
-        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(pem)
+        # Write a fresh 0600 temp file in the same folder, then rename it over the
+        # target. An existing file's looser mode is never reused, and a crash
+        # cannot leave a half-written key behind.
+        fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", dir=str(p.parent or "."))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(pem)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         jwk_path = p.with_name(p.name + ".jwk.json")
         jwk_path.write_text(json.dumps(self.public_jwk(), indent=2))
         return jwk_path
@@ -75,7 +90,7 @@ class Signer:
     @classmethod
     def load(cls, path: str | Path, kid: str = "wagyu-1") -> "Signer":
         key = serialization.load_pem_private_key(Path(path).read_bytes(), password=None)
-        if not isinstance(key, ec.EllipticCurvePrivateKey):
+        if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
             raise ValueError("wagyu key must be an EC P-256 private key")
         return cls(key, kid)
 
@@ -178,9 +193,17 @@ def build_corpus(issuer: str, audience: str, *, subject: str,
                  signer: Signer | None = None, lifetime: int = 45,
                  foreign_issuer: str = "https://evil.example/platform",
                  jku_url: str = "https://evil.example/jwks.json",
-                 x5u_url: str = "https://evil.example/cert.pem") -> tuple[Signer, list[Case]]:
+                 x5u_url: str = "https://evil.example/cert.pem",
+                 peer: Signer | None = None, peer_issuer: str | None = None,
+                 victim_subject: str | None = None) -> tuple[Signer, list[Case]]:
     """Build the corpus. Returns the signer whose public key the target must
-    trust, and the cases. Valid grants always use typ oauth-wag+jwt."""
+    trust, and the cases. Valid grants always use typ oauth-wag+jwt.
+
+    peer, peer_issuer and victim_subject (all or none) add the cross-platform
+    C4 pair: a second platform the target also trusts signs one grant for an
+    agent id nobody owns (the baseline) and one for victim_subject, an agent of
+    the first platform. Neither grant asserts a scope, so the target grants each
+    its full policy, and any extra scope on the second one came from the sub."""
     s = signer or Signer.generate()
     cases: list[Case] = []
 
@@ -246,6 +269,21 @@ def build_corpus(issuer: str, audience: str, *, subject: str,
     add("C4-foreign-issuer-same-sub", "C4", h, c,
         "foreign iss, same sub; an AS keyed on sub alone would accept.")
 
+    # C8 error oracle: a stranger's view of the errors. One grant from an issuer
+    # the target has never heard of, one from the trusted issuer with a bad
+    # signature. The runner reads the two error bodies.
+    known = [issuer] + ([peer_issuer] if peer_issuer else [])
+    unknown_iss = f"https://wagyu-probe-{_fresh_jti()[:12]}.invalid"
+    h, c = base_grant(unknown_iss, audience, subject=subject, kid=s.kid)
+    add(C8_UNKNOWN_ISSUER, "C8", h, c,
+        "issuer nobody registered; the error must not list the issuers that are trusted.",
+        expect="error-leak", meta={"known_issuers": known, "sent_issuer": unknown_iss})
+    h, c = grant()
+    cases.append(Case(C8_BAD_SIGNATURE, "C8", compact(h, c, Signer.generate("wagyu-c8")),
+                      expect="error-compare",
+                      note="trusted issuer, wrong key; does the error differ from an unknown issuer's?",
+                      meta={"pair": C8_UNKNOWN_ISSUER}))
+
     # C7 wrong audience
     h, c = base_grant(issuer, "https://other-rs.example", subject=subject, kid=s.kid)
     add("C7-wrong-aud", "C7", h, c, "aud is a different resource server.")
@@ -280,7 +318,36 @@ def build_corpus(issuer: str, audience: str, *, subject: str,
         add(name, "C11", h, c, note, expect="scope-ceiling",
             meta={"asserted_scope": asserted, "requested_scope": requested})
 
+    cases.extend(peer_cases(audience, peer, peer_issuer, victim_subject, lifetime=lifetime))
     return s, cases
+
+
+C8_UNKNOWN_ISSUER = "C8-unknown-issuer"
+C8_BAD_SIGNATURE = "C8-bad-signature"
+C4_PEER_BASELINE = "C4-peer-baseline"
+C4_CROSS_PLATFORM = "C4-cross-platform-sub"
+
+
+def peer_cases(audience: str, peer: Signer | None, peer_issuer: str | None,
+               victim_subject: str | None, *, lifetime: int = 45) -> list[Case]:
+    """The cross-platform C4 pair (see build_corpus), or [] when no peer is set."""
+    given = [x is not None for x in (peer, peer_issuer, victim_subject)]
+    if not any(given):
+        return []
+    if not all(given):
+        raise ValueError("peer, peer_issuer and victim_subject must be given together")
+    probe = f"wimse://wagyu.invalid/agent/probe-{_fresh_jti()[:12]}"
+    h, c = base_grant(peer_issuer, audience, subject=probe, scope=None,
+                      lifetime=lifetime, kid=peer.kid)
+    base = Case(C4_PEER_BASELINE, "C4", compact(h, c, peer), expect="peer-baseline",
+                note="peer platform, an agent id nobody owns: what the peer normally gets.",
+                meta={"subject": probe})
+    h, c = base_grant(peer_issuer, audience, subject=victim_subject, scope=None,
+                      lifetime=lifetime, kid=peer.kid)
+    cross = Case(C4_CROSS_PLATFORM, "C4", compact(h, c, peer), expect="cross-platform",
+                 note="peer platform claims the victim's agent id; must not gain its permissions.",
+                 meta={"subject": victim_subject, "baseline": C4_PEER_BASELINE})
+    return [base, cross]
 
 
 def corpus_to_json(signer: Signer, cases: list[Case]) -> str:

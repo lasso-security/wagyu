@@ -81,8 +81,8 @@ Each write-up has a scenario, a goal, two graded hints, the relevant spec text, 
 | [alg-confusion](alg-confusion.md) | `alg: none` / HS256 accepted | admin API | yes (C2) |
 | [lenient-typ](lenient-typ.md) | Any signed JWT accepted as a grant | admin API | yes (C1) |
 | [replay](replay.md) | Grant redeemable twice | token response | yes (C5) |
-| [sub-alone](sub-alone.md) | Policy keyed on `sub` only | admin API | no (documented gap, C4) |
-| [error-oracle](error-oracle.md) | Verbose errors, leaked staging key | admin API | no (documented gap, C8) |
+| [sub-alone](sub-alone.md) | Policy keyed on `sub` only | admin API | yes (C4, with `--peer-key`) |
+| [error-oracle](error-oracle.md) | Verbose errors, leaked staging key | admin API | yes (C8) |
 | [weak-metadata](weak-metadata.md) | Weak algs and an `oct` key published | published JWKS | passive signals (C2) |
 
 The write-ups quote the draft as `(draft -02, line N)`. The line numbers are those of the Markdown source of draft -02, published at https://datatracker.ietf.org/doc/html/draft-carleton-workload-authz-grant-02. Where the draft is silent or permissive (scope-echo, scope-split, replay, error-oracle), the write-up says so plainly: that is a spec gap, not a violation.

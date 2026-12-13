@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import ast
+import errno
 import http.client
-import os
 import pathlib
 import re
 import subprocess
@@ -176,14 +176,21 @@ def test_bad_content_length_is_400_and_oversize_is_413(tmp_path):
         _stop(server, t)
 
 
-@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can bind port 1")
-def test_main_non_eaddrinuse_error_is_reported_verbatim(tmp_path):
-    r = subprocess.run(
-        [sys.executable, "-m", "wagyu_lab", "--port", "1",
-         "--state-dir", str(tmp_path)],
-        cwd=ROOT, capture_output=True, text=True, timeout=30)
-    assert r.returncode == 2
-    assert "in use" not in r.stderr and r.stderr.strip()
+def test_main_non_eaddrinuse_error_is_reported_verbatim(tmp_path, monkeypatch, capsys):
+    # Inject the bind failure: whether a real low port fails depends on euid
+    # and ip_unprivileged_port_start. test_main_exits_nonzero_on_busy_port
+    # covers a real bind failure.
+    import wagyu_lab.__main__ as lab_main
+
+    def refuse(host, port, state):
+        raise OSError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(lab_main, "make_server", refuse)
+    rc = lab_main.main(["--port", "1", "--state-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "in use" not in err
+    assert "cannot bind 127.0.0.1:1" in err and "Permission denied" in err
 
 
 def _get_with_host(server, host):

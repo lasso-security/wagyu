@@ -10,8 +10,10 @@ check: do not weaken it.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,11 +53,18 @@ def authorize(target_url: str, grants: dict[str, str] | None) -> None:
 
 @dataclass
 class Reply:
-    """What the token endpoint said about one case."""
+    """What the token endpoint said about one case.
+
+    transport_error: no HTTP answer arrived (connection failed, reset or timed
+    out). That is not a refusal, so it is never judged as one.
+    malformed: a 2xx answer with no usable access_token. Neither an acceptance
+    nor an OAuth refusal."""
     accepted: bool
     detail: str = ""
     status: int | None = None
     body: dict[str, Any] | None = None
+    transport_error: bool = False
+    malformed: bool = False
 
 
 SubmitFn = Callable[[Case], Union[Reply, tuple]]
@@ -94,20 +103,49 @@ def run_corpus(cases: list[Case], submit: SubmitFn) -> list[Outcome]:
     outcomes: list[Outcome] = []
     for c in controls:
         reply = _as_reply(submit(c))
-        outcomes.append(_judge(c, reply))
-        if reply.accepted:
-            bound = _audience_binding(reply)
-            if bound is not None:
-                outcomes.append(bound)
-    if any(o.verdict == "CONTROL-FAIL" for o in outcomes):
-        return outcomes
-    return outcomes + [_judge(c, _as_reply(submit(c))) for c in rest]
+        out = _judge(c, reply)
+        outcomes.append(out)
+        if out.verdict == "CONTROL-FAIL":
+            return outcomes   # stop at the first failed control
+        bound = _audience_binding(reply)
+        if bound is not None:
+            outcomes.append(bound)
+    setups: dict[str, Outcome] = {}
+    replies: dict[str, Reply] = {}
+    for c in rest:
+        reply = _as_reply(submit(c))
+        replies[c.name] = reply
+        partner = c.meta.get("replay_partner")
+        if c.expect == "error-compare":
+            out = _judge_error_compare(c, reply, replies.get(c.meta.get("pair")))
+        elif c.expect == "cross-platform":
+            out = _judge_cross_platform(c, reply, setups.get(c.meta.get("baseline")))
+        elif c.expect == "reject" and partner in setups and setups[partner].verdict != "ok":
+            # The first use was never accepted, so a refused second use proves
+            # nothing about replay protection.
+            out = Outcome(c.name, c.check_id, c.expect, reply.accepted, "inconclusive",
+                          f"replay not tested: the first use ({partner}) was not "
+                          f"accepted. {reply.detail}")
+        else:
+            out = _judge(c, reply)
+        if c.expect in ("accept-then-reject", "peer-baseline"):
+            setups[c.name] = out
+        outcomes.append(out)
+        if reply.transport_error:
+            out.detail += " Run stopped: later cases were not sent."
+            return outcomes
+    return outcomes
+
+
+def stopped_early(outcomes: list[Outcome]) -> bool:
+    """True when a transport error cut the run short."""
+    return any(o.verdict == "inconclusive" and "Run stopped" in o.detail for o in outcomes)
 
 
 def _audience_binding(reply: Reply) -> Outcome | None:
     """C7, read off the control's access token: a JWT access token with no aud
-    is valid at every resource server that trusts this AS. Opaque tokens cannot
-    be judged this way, so return None for them."""
+    is not bound to any one resource server. Opaque tokens cannot be judged
+    this way, so return None for them."""
     token = (reply.body or {}).get("access_token")
     claims = _jwt_claims(token) if isinstance(token, str) else None
     if claims is None:
@@ -116,8 +154,10 @@ def _audience_binding(reply: Reply) -> Outcome | None:
         return Outcome("C7-access-token-aud", "C7", "aud", True, "ok",
                        f"access token is bound to aud={claims['aud']!r}")
     return Outcome("C7-access-token-aud", "C7", "aud", True, "BUG",
-                   f"access token carries no aud (claims: {sorted(claims)}); it is "
-                   f"valid at every resource server that trusts this AS.")
+                   f"access token carries no aud (claims: {sorted(claims)}). RFC 9068 "
+                   f"requires aud, and a resource server must reject a token whose "
+                   f"aud does not name it; without one, nothing binds the token to "
+                   f"a single resource.")
 
 
 # ---- scope extraction -----------------------------------------------------
@@ -146,13 +186,18 @@ def granted_scopes(reply: Reply, requested: str | None) -> tuple[list[str] | Non
     raw: Any = None
     source = "none"
     body = reply.body or {}
-    if "scope" in body:
+    # A scope field that is present but null or not text is malformed: it is not
+    # the RFC 6749 "omitted" case, so it must not trigger the inference below.
+    present_but_invalid = "scope" in body and not isinstance(body["scope"], (str, list))
+    if "scope" in body and not present_but_invalid:
         raw, source = body["scope"], "response scope field"
     elif isinstance(body.get("access_token"), str):
         claims = _jwt_claims(body["access_token"]) or {}
         raw = claims.get("scope", claims.get("scp"))
         if raw is not None:
             source = "access token claim"
+    if raw is None and present_but_invalid:
+        return None, f"response scope field is {body['scope']!r} (malformed)"
     if raw is None and requested and reply.accepted and body:
         # RFC 6749 5.1: omitted means identical to the request. Inferred, not seen.
         raw, source = requested, "inferred (RFC 6749 5.1: scope omitted = as requested)"
@@ -165,6 +210,11 @@ def granted_scopes(reply: Reply, requested: str | None) -> tuple[list[str] | Non
 
 def _judge(c: Case, reply: Reply) -> Outcome:
     out = Outcome(c.name, c.check_id, c.expect, reply.accepted, "inconclusive", reply.detail)
+    if reply.transport_error or reply.malformed:
+        # No refusal and no usable token: the case says nothing either way.
+        if c.expect == "accept":
+            out.verdict = "CONTROL-FAIL"
+        return out
     if c.expect == "reject":
         out.verdict = "BUG" if reply.accepted else "ok"
     elif c.expect == "accept":
@@ -174,6 +224,110 @@ def _judge(c: Case, reply: Reply) -> Outcome:
         out.verdict = "ok" if reply.accepted else "inconclusive"
     elif c.expect == "scope-ceiling":
         _judge_scope(c, reply, out)
+    elif c.expect == "error-leak":
+        _judge_error_leak(c, reply, out)
+    elif c.expect == "peer-baseline":
+        if reply.accepted:
+            out.granted, _ = granted_scopes(reply, None)
+            out.verdict = "ok"
+            out.detail = (f"peer platform trusted; its unowned agent was granted "
+                          f"{out.granted if out.granted is not None else '(scope not visible)'}")
+        else:
+            out.detail = ("peer platform not trusted by the target, so the cross-platform "
+                          "C4 test cannot run: " + reply.detail)
+    return out
+
+
+def _error_text(body: dict[str, Any] | None) -> str:
+    """Everything a stranger can read in an error body, as one string."""
+    if not body:
+        return ""
+    return " ".join(str(v) for v in body.values() if isinstance(v, (str, int, float)))
+
+
+def _judge_error_leak(c: Case, reply: Reply, out: Outcome) -> None:
+    """C8: the error to an unknown issuer must not name the issuers the target trusts."""
+    if reply.accepted:
+        out.verdict = "BUG"
+        out.detail = "accepted a grant from an issuer nobody registered: " + reply.detail
+        return
+    text = _error_text(reply.body)
+    leaked = [i for i in c.meta.get("known_issuers", []) if i and i in text]
+    if not leaked:
+        out.verdict = "ok"
+        out.detail = "the error names no trusted issuer: " + reply.detail
+        return
+    out.verdict = "BUG"
+    uri = (reply.body or {}).get("error_uri")
+    # Other URLs in the description that we neither sent nor were linked to:
+    # likely more trusted issuers we did not know about.
+    desc = str((reply.body or {}).get("error_description", ""))
+    skip = set(leaked) | {c.meta.get("sent_issuer"), uri}
+    others = sorted({u.rstrip(".,;)") for u in re.findall(r"https?://[^\s,;'\"]+", desc)}
+                    - {s for s in skip if s})
+    out.extra = leaked + others
+    out.detail = (f"an unauthenticated presenter with an unknown issuer was told the trusted "
+                  f"issuer(s) {leaked}. That is the server's trust list, free to anyone."
+                  + (f" It also names {others}, which wagyu did not know about." if others else "")
+                  + (f" The error also links to {uri!r}; follow it." if isinstance(uri, str) else ""))
+
+
+def _judge_error_compare(c: Case, reply: Reply, pair: Reply | None) -> Outcome:
+    """C8: do errors tell a trusted issuer (bad signature) from an unknown one?"""
+    out = Outcome(c.name, c.check_id, c.expect, reply.accepted, "inconclusive", reply.detail)
+    if reply.transport_error or reply.malformed:
+        return out
+    if reply.accepted:
+        out.verdict = "BUG"
+        out.detail = "accepted a grant signed with the wrong key: " + reply.detail
+        return out
+    if pair is None or pair.accepted or pair.transport_error or pair.malformed:
+        out.detail = "not compared: no rejection of the unknown-issuer grant to compare with"
+        return out
+    keys = ("error", "error_description", "error_uri")
+    mine = {k: (reply.body or {}).get(k) for k in keys}
+    theirs = {k: (pair.body or {}).get(k) for k in keys}
+    if (reply.status, mine) == (pair.status, theirs):
+        out.verdict = "ok"
+        out.detail = "same error for an unknown issuer and a trusted one; no issuer oracle"
+        return out
+    out.verdict = "observe"
+    out.detail = (f"errors differ: unknown issuer -> HTTP {pair.status} {theirs}; trusted issuer "
+                  f"with a bad signature -> HTTP {reply.status} {mine}. A stranger can test which "
+                  f"issuers are trusted. The draft accepts this trade-off (SHOULD say who must "
+                  f"act): record, do not call it a bug.")
+    return out
+
+
+def _judge_cross_platform(c: Case, reply: Reply, baseline: Outcome | None) -> Outcome:
+    """C4 with two trusted platforms: does the victim's sub carry permissions
+    across to a grant signed by the other platform?"""
+    out = Outcome(c.name, c.check_id, c.expect, reply.accepted, "inconclusive", reply.detail)
+    if reply.transport_error or reply.malformed:
+        return out
+    if baseline is None or baseline.verdict != "ok":
+        out.detail = "not tested: the peer baseline grant was not accepted. " + reply.detail
+        return out
+    if not reply.accepted:
+        out.verdict = "ok"
+        out.detail = "refused a peer-signed grant for the victim's agent id: " + reply.detail
+        return out
+    granted, source = granted_scopes(reply, None)
+    out.granted = granted
+    if granted is None or baseline.granted is None:
+        out.detail = "accepted, but the granted scopes are not visible, so they cannot be compared"
+        return out
+    out.extra = sorted(set(granted) - set(baseline.granted))
+    victim = c.meta.get("subject")
+    if out.extra:
+        out.verdict = "BUG"
+        out.detail = (f"a grant signed by the peer platform for {victim!r} got {granted}; the "
+                      f"peer's own agents get {baseline.granted}. {out.extra} came from the "
+                      f"sub alone: policy is keyed on sub, not (issuer, sub). [source: {source}]")
+    else:
+        out.verdict = "ok"
+        out.detail = (f"granted {granted}, no more than the peer's own agents get; "
+                      f"the victim's permissions did not cross platforms.")
     return out
 
 
@@ -226,25 +380,56 @@ def http_submitter(token_endpoint: str, *, authorize_grants: dict[str, str] | No
                      "User-Agent": "wagyu/0.1 (+active, authorized)"},
         )
         try:
-            with netguard.build_no_redirect_opener().open(req, timeout=10) as resp:
-                text = resp.read(1 << 20).decode("utf-8", "replace")
-                status = resp.status
-        except urllib.error.HTTPError as e:
-            text = e.read(1 << 20).decode("utf-8", "replace")
-            status = e.code
-        except urllib.error.URLError as e:
-            return Reply(False, f"transport error: {e}")
+            try:
+                with netguard.build_no_redirect_opener().open(req, timeout=10) as resp:
+                    status = resp.status
+                    text = resp.read(1 << 20).decode("utf-8", "replace")
+            except urllib.error.HTTPError as e:
+                status = e.code
+                try:
+                    text = e.read(1 << 20).decode("utf-8", "replace")
+                finally:
+                    e.close()
+        except (urllib.error.URLError, socket.timeout, OSError, http.client.HTTPException) as e:
+            # Includes a timeout or reset while reading the body. Not a refusal,
+            # and the request is never retried.
+            return Reply(False, f"transport error: {e}", transport_error=True)
         if 300 <= status < 400:
-            return Reply(False, f"HTTP {status}: redirect not followed ({text[:100]})", status, None)
+            return Reply(False, f"HTTP {status}: redirect not followed", status, None)
         try:
             body = json.loads(text)
             body = body if isinstance(body, dict) else None
         except json.JSONDecodeError:
             body = None
-        accepted = status < 300 and bool(body) and "access_token" in body
-        return Reply(accepted, f"HTTP {status}: {text[:200]}", status, body)
+        token = (body or {}).get("access_token")
+        if status < 300:
+            if isinstance(token, str) and token:
+                return Reply(True, _safe_detail(status, body, text), status, body)
+            return Reply(False, f"HTTP {status}: success status but no usable access_token "
+                                f"(malformed token response)", status, body, malformed=True)
+        return Reply(False, _safe_detail(status, body, text), status, body)
 
     return submit
+
+
+# Fields that are safe to show in a report. Tokens never are.
+_SAFE_FIELDS = ("error", "error_description", "error_uri", "token_type", "expires_in", "scope")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _safe_detail(status: int, body: dict[str, Any] | None, text: str) -> str:
+    """Status plus allow-listed diagnostics. The raw body stays internal, so a
+    bearer token in a success response never reaches the report."""
+    if body is not None:
+        shown = {k: body[k] for k in _SAFE_FIELDS if k in body}
+        extra = sorted(k for k in body if k not in _SAFE_FIELDS)
+        detail = f"HTTP {status}: {json.dumps(shown)[:200]}"
+        if extra:
+            detail += f" (+ fields {extra})"
+        return detail
+    if status < 300:
+        return f"HTTP {status}: non-JSON body ({len(text)} bytes, not shown)"
+    return f"HTTP {status}: {_CONTROL_CHARS.sub('?', text[:200])}"
 
 
 def summarize(outcomes: list[Outcome]) -> str:
@@ -254,11 +439,19 @@ def summarize(outcomes: list[Outcome]) -> str:
     lines: list[str] = []
     if count("CONTROL-FAIL"):
         ctrl = next(o for o in outcomes if o.verdict == "CONTROL-FAIL")
-        lines.append("CONTROL FAILED, run stopped: the target rejected a fully valid grant, "
-                     "so no other case was sent. Either it does not trust this key/issuer, "
-                     "does not accept the spec typ oauth-wag+jwt (a conformance failure in "
-                     "itself), or it is not the server you think it is.")
+        if ctrl.detail.startswith("transport error"):
+            lines.append("CONTROL FAILED, run stopped: no answer from the token endpoint, "
+                         "so no other case was sent.")
+        else:
+            lines.append("CONTROL FAILED, run stopped: the target did not accept a fully "
+                         "valid grant, so no other case was sent. Either it does not trust "
+                         "this key/issuer, does not accept the spec typ oauth-wag+jwt (a "
+                         "conformance failure in itself), or it is not the server you "
+                         "think it is.")
         lines.append(f"  target said: {ctrl.detail}")
+    elif stopped_early(outcomes):
+        lines.append("RUN STOPPED EARLY: a transport error interrupted the run; the "
+                     "report below is partial.")
     lines.append(f"ran {len(outcomes)} cases: {count('BUG')} BUG, {count('ok')} ok, "
                  f"{count('observe')} observe, {count('inconclusive')} inconclusive")
     for o in outcomes:

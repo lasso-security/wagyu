@@ -76,9 +76,17 @@ def _es256_verify(pub: ec.EllipticCurvePublicKey, signing_input: bytes, sig: byt
         return False
 
 
+# NumericDate sanity bound (about the year 5138). Huge integers are rejected
+# here instead of reaching math.isfinite, which raises OverflowError on them.
+_MAX_NUMERIC_DATE = 10 ** 11
+
+
 def _finite_number(v) -> bool:
-    return (not isinstance(v, bool) and isinstance(v, (int, float))
-            and math.isfinite(v))
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, int):
+        return abs(v) < _MAX_NUMERIC_DATE
+    return isinstance(v, float) and math.isfinite(v) and abs(v) < _MAX_NUMERIC_DATE
 
 
 def _jwk_to_public(jwk: dict) -> ec.EllipticCurvePublicKey:
@@ -129,12 +137,13 @@ class LabAS:
 
     # -- token endpoint ----------------------------------------------------
     def _err(self, error: str, why: str) -> tuple:
-        desc = "grant rejected"
         if "error_oracle" in self.flaws:  # error_oracle: names the check and trusted issuers
             desc = (f"{why}; trusted issuers: "
-                    f"{', '.join(r.issuer for r in self.registrations)}; "
-                    f"onboarding docs: /lab/{self.name}/docs/quickstart")
-        return 400, {"error": error, "error_description": desc}
+                    f"{', '.join(r.issuer for r in self.registrations)}")
+            # error_uri: the onboarding docs, handed to any unauthenticated presenter
+            return 400, {"error": error, "error_description": desc,
+                         "error_uri": f"{self.issuer}/docs/quickstart"}
+        return 400, {"error": error, "error_description": "grant rejected"}
 
     def token(self, form: dict) -> tuple:
         try:
@@ -194,7 +203,7 @@ class LabAS:
         now = time.time()
         exp, nbf = claims.get("exp"), claims.get("nbf", 0)
         if not _finite_number(exp):
-            raise _Reject("invalid_grant", "exp is required")
+            raise _Reject("invalid_grant", "exp is missing or not a valid time")
         if not _finite_number(nbf):
             raise _Reject("invalid_grant", "nbf is not a number")
         if "iat" in claims and not _finite_number(claims["iat"]):

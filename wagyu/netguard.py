@@ -5,18 +5,25 @@ resource_metadata, jwks_uri, redirects). A hostile target could point those at
 cloud metadata (169.254.169.254), loopback services or file: URLs. Every such
 fetch goes through here.
 
-Residual risk: the address is checked at resolution time, then urllib resolves
-the name again when it connects. A DNS-rebinding server can answer differently
-the second time (TOCTOU). Pinning the connection to the checked address is not
-done here; run the scanner from a host with no sensitive internal reachability.
+DNS rebinding: the check resolves the name once, and the connection then goes
+to an address from that same, approved answer. The name is never resolved a
+second time, so a rebinding server cannot swap in a private address between the
+check and the connect. TLS still verifies the certificate against the original
+hostname. With --allow-private nothing is blocked, so nothing is pinned.
+
+Time: one elapsed-time budget covers the connection, the body read and every
+redirect hop, so a server that trickles bytes cannot hold a scan open.
 """
 
 from __future__ import annotations
 
+import functools
+import http.client
 import ipaddress
 import re
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -28,6 +35,10 @@ ALLOWED_SCHEMES = ("http", "https")
 
 class Blocked(ValueError):
     """A URL was refused by the guard."""
+
+
+class FetchTimeout(TimeoutError):
+    """The fetch ran past its total time budget (scanner-side, not the target's verdict)."""
 
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -138,15 +149,19 @@ class TrustedOrigin:
 
 
 def check_url(url: str, *, allow_private: bool, resolve=socket.getaddrinfo,
-              trusted: Optional[TrustedOrigin] = None) -> None:
+              trusted: Optional[TrustedOrigin] = None) -> Optional[list[str]]:
     """Raise Blocked unless the URL is well-formed http(s) and (unless
     allow_private, or it is the trusted origin on its pinned addresses) every
-    address its host resolves to is public. Scheme and syntax checks are
-    unconditional."""
+    address its host resolves to is public. Scheme, syntax and port checks are
+    unconditional.
+
+    Returns the approved addresses, for the caller to connect to; None when
+    allow_private skipped resolution."""
     try:
         p = urlparse(url)
         host = p.hostname
         username = p.username
+        p.port  # raises ValueError on a non-numeric or out-of-range port
     except ValueError:
         raise Blocked("malformed URL") from None
     if p.scheme.lower() not in ALLOWED_SCHEMES:
@@ -158,7 +173,7 @@ def check_url(url: str, *, allow_private: bool, resolve=socket.getaddrinfo,
     if username is not None or not _NETLOC_OK.fullmatch(p.netloc):
         raise Blocked("malformed authority")
     if allow_private:
-        return
+        return None
     try:
         addrs = _addresses(host, resolve)
     except (OSError, ValueError):
@@ -166,10 +181,11 @@ def check_url(url: str, *, allow_private: bool, resolve=socket.getaddrinfo,
     if not addrs:
         raise Blocked("unresolvable")
     if trusted is not None and _origin(url) == trusted.origin and set(addrs) <= trusted.addrs:
-        return
+        return addrs
     for a in addrs:
         if is_blocked_ip(a):
             raise Blocked(f"{host} resolves to non-public address {a}")
+    return addrs
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -177,12 +193,63 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def build_no_redirect_opener(context: ssl.SSLContext | None = None) -> urllib.request.OpenerDirector:
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """Connects to a pre-approved address instead of resolving the host again."""
+
+    def __init__(self, *args, pinned_ip: Optional[str] = None, **kw):
+        super().__init__(*args, **kw)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        if self._pinned_ip is None:
+            return super().connect()
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout,
+                                             self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Like _PinnedHTTPConnection; TLS SNI and certificate checks use the real hostname."""
+
+    def __init__(self, *args, pinned_ip: Optional[str] = None, **kw):
+        super().__init__(*args, **kw)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        if self._pinned_ip is None:
+            return super().connect()
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout,
+                                        self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_ip: Optional[str]):
+        super().__init__()
+        self._pinned_ip = pinned_ip
+
+    def http_open(self, req):
+        return self.do_open(functools.partial(_PinnedHTTPConnection, pinned_ip=self._pinned_ip), req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context: ssl.SSLContext, pinned_ip: Optional[str]):
+        super().__init__(context=context)
+        self._ctx = context
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req):
+        return self.do_open(functools.partial(_PinnedHTTPSConnection, pinned_ip=self._pinned_ip),
+                            req, context=self._ctx)
+
+
+def build_no_redirect_opener(context: ssl.SSLContext | None = None, *,
+                             pinned_ip: Optional[str] = None) -> urllib.request.OpenerDirector:
     """An opener with HTTP/HTTPS only (no file:, ftp:, data:, env proxies) that
-    never follows redirects."""
+    never follows redirects. With pinned_ip, every connection goes to that
+    address and the hostname is not resolved again."""
     op = urllib.request.OpenerDirector()
-    for h in (urllib.request.HTTPHandler(),
-              urllib.request.HTTPSHandler(context=context or ssl.create_default_context()),
+    for h in (_PinnedHTTPHandler(pinned_ip),
+              _PinnedHTTPSHandler(context or ssl.create_default_context(), pinned_ip),
               _NoRedirect(),
               urllib.request.HTTPDefaultErrorHandler(),
               urllib.request.HTTPErrorProcessor()):
@@ -190,29 +257,56 @@ def build_no_redirect_opener(context: ssl.SSLContext | None = None) -> urllib.re
     return op
 
 
+def _read_capped(resp, max_bytes: int, deadline: float) -> bytes:
+    """Read the body in whatever pieces arrive, enforcing the size cap and the
+    deadline as it goes. A partial body is never returned as complete."""
+    read1 = getattr(resp, "read1", None) or resp.read
+    chunks, total = [], 0
+    while True:
+        if time.monotonic() > deadline:
+            raise FetchTimeout("response read exceeded the time budget")
+        chunk = read1(min(65536, max_bytes + 1 - total))
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError("response exceeds size cap")
+
+
 def guarded_get(url: str, *, allow_private: bool, headers: dict[str, str],
                 timeout: float, max_bytes: int, max_hops: int = 5,
                 trusted: Optional[TrustedOrigin] = None,
-                resolve=socket.getaddrinfo) -> tuple[int, dict[str, str], bytes, str]:
+                resolve=socket.getaddrinfo,
+                total_timeout: Optional[float] = None) -> tuple[int, dict[str, str], bytes, str]:
     """GET with manual redirect handling. Returns (status, headers, body, final_url).
     A header sent more than once appears once, its values joined with ", ".
 
-    check_url runs on every hop. `trusted` (the origin the user typed, pinned to
-    its first-resolved addresses) is the only exemption from the private check;
-    the scheme and syntax checks are never skipped. 4xx/5xx are returned, not
-    raised."""
-    opener = build_no_redirect_opener()
+    check_url runs on every hop, and each connection goes to an address that
+    check approved. `trusted` (the origin the user typed, pinned to its
+    first-resolved addresses) is the only exemption from the private check; the
+    scheme and syntax checks are never skipped. total_timeout (default 3x
+    timeout) bounds the whole fetch, redirects included. 4xx/5xx are returned,
+    not raised."""
+    deadline = time.monotonic() + (total_timeout if total_timeout is not None else 3 * timeout)
     cur = url
     for _ in range(max_hops + 1):
-        check_url(cur, allow_private=allow_private, resolve=resolve, trusted=trusted)
+        addrs = check_url(cur, allow_private=allow_private, resolve=resolve, trusted=trusted)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FetchTimeout("fetch exceeded the time budget")
+        opener = build_no_redirect_opener(pinned_ip=addrs[0] if addrs else None)
         req = urllib.request.Request(cur, headers=headers)
         try:
-            with opener.open(req, timeout=timeout) as resp:
-                status, hdrs, body = resp.status, resp.headers, resp.read(max_bytes + 1)
+            with opener.open(req, timeout=min(timeout, remaining)) as resp:
+                status, hdrs = resp.status, resp.headers
+                body = _read_capped(resp, max_bytes, deadline)
         except urllib.error.HTTPError as e:
-            status, hdrs, body = e.code, e.headers, e.read(max_bytes + 1)
-        if len(body) > max_bytes:
-            raise ValueError("response exceeds size cap")
+            try:
+                status, hdrs = e.code, e.headers
+                body = _read_capped(e, max_bytes, deadline)
+            finally:
+                e.close()
         # Repeated headers (several WWW-Authenticate challenges) are joined
         # with ", " (RFC 9110 5.3) so no value is lost to the last one.
         hmap: dict[str, str] = {}

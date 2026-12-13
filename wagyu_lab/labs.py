@@ -37,7 +37,7 @@ def _lab(name, flaws, title, flag_at, bugs=(), observe=(), passive=(), **kw) -> 
 
 _C1_TYPS = ("C1-typ-wag+jwt", "C1-typ-jwt", "C1-typ-at+jwt", "C1-typ-JWT", "C1-typ-absent")
 
-LABS: Dict[str, Lab] = {l.name: l for l in (
+LABS: Dict[str, Lab] = {lab.name: lab for lab in (
     _lab("secure", (), "Secure baseline: a correct WAG authorization server", None),
     _lab("scope-echo", ("scope_echo",), "Scope echo: the requested scope is granted as-is",
          "admin",
@@ -57,11 +57,10 @@ LABS: Dict[str, Lab] = {l.name: l for l in (
     _lab("replay", ("no_replay",), "Replay: a grant can be redeemed more than once",
          "token-response", bugs=("C5-replay-2",)),
     _lab("sub-alone", ("sub_alone",), "Sub alone: agent policy keyed on sub without the issuer",
-         "admin", wagyu_detects=False,
-         gap="wagyu's C4 case uses an unregistered issuer; it cannot present a second trusted platform"),
+         "admin", bugs=("C4-cross-platform-sub",)),
     _lab("error-oracle", ("error_oracle", "default_key"),
          "Error oracle: verbose errors lead to a leaked staging key", "admin",
-         wagyu_detects=False, gap="wagyu has no C8 cases yet"),
+         bugs=("C8-unknown-issuer",), observe=("C8-bad-signature",)),
     _lab("weak-metadata", ("weak_metadata",),
          "Weak metadata: weak algorithms and a symmetric key published", "jwks",
          passive=(("C2", "weak signature algorithms advertised"),
@@ -69,13 +68,18 @@ LABS: Dict[str, Lab] = {l.name: l for l in (
 )}
 
 
+# Labs that also trust EVIL_PLATFORM, so wagyu can run its cross-platform C4 test.
+PEER_LABS = frozenset({"secure", "sub-alone"})
+
+
 def registrations_for(lab: Lab, state: LabState) -> List[Registration]:
     regs = [Registration(PLATFORM, state.platform,
                          {ADMIN_BOT: frozenset({READ, ADMIN}), REPORTER: frozenset({READ})},
                          frozenset({READ}))]
-    if lab.name == "sub-alone":
+    if lab.name in PEER_LABS:
         # Under sub_alone, a grant for ADMIN_BOT from this issuer picks up
-        # platform.example's admin policy.
+        # platform.example's admin policy. The secure lab trusts it too, so the
+        # cross-platform C4 test has a correct server to stay quiet on.
         regs.append(Registration(EVIL_PLATFORM, state.evil_platform, {}, frozenset({READ})))
     if lab.name == "error-oracle":
         # default_key: a staging registration whose default scopes include

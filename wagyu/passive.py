@@ -8,6 +8,7 @@ to run against any adopter. Standard library only, no third-party deps.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
 import socket
@@ -93,7 +94,11 @@ def _err(url: str, e: Exception) -> str:
     return f"{url}: blocked: {e}" if isinstance(e, Blocked) else f"{url}: {e}"
 
 
-FETCH_ERRORS = (urllib.error.URLError, Blocked, ValueError, json.JSONDecodeError, socket.timeout, UnicodeDecodeError)
+# OSError covers resets and RemoteDisconnected (a peer closing before the status
+# line); HTTPException covers protocol errors. Any of them just means "try the
+# next discovery candidate", never an aborted scan.
+FETCH_ERRORS = (urllib.error.URLError, Blocked, ValueError, json.JSONDecodeError, socket.timeout,
+                UnicodeDecodeError, OSError, http.client.HTTPException)
 
 
 def _parse(url: str):
@@ -172,9 +177,11 @@ def _prm_from_challenge(res: "ScanResult", target: str) -> str | None:
 
 
 def _rsa_modulus_bits(n_b64url: str) -> int:
+    """Significant bits of the modulus (2047 for a 256-byte value starting 0x40)."""
     pad = "=" * (-len(n_b64url) % 4)
-    raw = base64.urlsafe_b64decode(n_b64url + pad).lstrip(b"\x00")
-    return len(raw) * 8
+    std = (n_b64url + pad).replace("-", "+").replace("_", "/")
+    raw = base64.b64decode(std, validate=True)  # urlsafe_b64decode would skip bad chars
+    return int.from_bytes(raw, "big").bit_length()
 
 
 def _collect_algs(discovery: dict[str, Any]) -> set[str]:
@@ -214,8 +221,8 @@ def scan(target: str, role: str = "auto", *, allow_private: bool = False) -> Sca
             res.prm_url, res.prm = prm_url, prm
             _check_prm(res, target, prm)
             servers = prm.get("authorization_servers") or []
-            if isinstance(servers, list) and servers:
-                as_target = str(servers[0])
+            if isinstance(servers, list) and servers and isinstance(servers[0], str):
+                as_target = servers[0]
 
     if role == "as" or (role == "auto" and res.prm is not None):
         res.role = "authorization-server"
@@ -254,7 +261,14 @@ def scan(target: str, role: str = "auto", *, allow_private: bool = False) -> Sca
 def _check_prm(res: ScanResult, target: str, prm: dict[str, Any]) -> None:
     """RFC 9728 protected-resource metadata checks (the MCP server itself)."""
     servers = prm.get("authorization_servers")
-    scopes = prm.get("scopes_supported") or []
+    scopes = prm.get("scopes_supported")
+    if scopes is None:
+        scopes = []
+    elif not isinstance(scopes, list):
+        res.add(_malformed("scopes_supported", scopes, "a list of strings"))
+        scopes = []
+    if servers is not None and not isinstance(servers, list):
+        res.add(_malformed("authorization_servers", servers, "a list of URLs"))
     res.add(Finding("C7", "protected-resource metadata found", "info", "info",
                     f"Resource advertises authorization server(s): {servers}. "
                     f"{len(scopes)} scope(s) advertised.",
@@ -271,12 +285,16 @@ def _check_prm(res: ScanResult, target: str, prm: dict[str, Any]) -> None:
                         f"reachable. Top target for the C11 scope-ceiling test.",
                         {"privileged_scopes": priv}))
     resource = prm.get("resource")
-    if resource and resource.rstrip("/") != target.rstrip("/"):
+    if resource is not None and not isinstance(resource, str):
+        res.add(_malformed("resource", resource, "a URL string"))
+    elif resource and resource != target:
+        # RFC 9728 3.3: the resource value must be identical to the URL used, so
+        # even a trailing-slash difference counts.
         res.add(Finding("C7", "resource identifier mismatch", "medium", "warn",
                         f"PRM 'resource' is {resource!r} but was fetched for "
-                        f"{target!r}. RFC 9728 requires them to match; a mismatch "
-                        f"weakens audience/resource binding and is worth probing.",
-                        {"resource": resource, "target": target}))
+                        f"{target!r}. RFC 9728 requires them to match exactly; a "
+                        f"mismatch weakens audience/resource binding and is worth "
+                        f"probing.", {"resource": resource, "target": target}))
     for s in servers if isinstance(servers, list) else []:
         u = _parse(str(s))
         if u.scheme == "http":
@@ -290,13 +308,23 @@ def _check_prm(res: ScanResult, target: str, prm: dict[str, Any]) -> None:
                             f"server: {s}.", {"authorization_server": s}))
 
 
+def _malformed(name: str, value: Any, want: str) -> Finding:
+    return Finding("C10", f"malformed {name}", "medium", "warn",
+                   f"Metadata field {name} is {value!r}; it must be {want}. It was "
+                   f"ignored, and checks that depend on it were skipped.",
+                   {"field": name, "value": repr(value)[:200]})
+
+
 def _check_issuer(res: ScanResult, d: dict[str, Any]) -> None:
     iss = d.get("issuer")
     if not iss:
         res.add(Finding("C10", "issuer missing", "medium", "warn",
                         "Discovery has no issuer field.", {}))
         return
-    u = _parse(str(iss))
+    if not isinstance(iss, str):
+        res.add(_malformed("issuer", iss, "an https URL"))
+        return
+    u = _parse(iss)
     if u.scheme == "http" and res.allow_private and netguard.is_private_host(u.hostname or ""):
         res.add(Finding("C10", "http issuer", "info", "info",
                         "http on a private host (allowed by --allow-private)",
@@ -306,9 +334,13 @@ def _check_issuer(res: ScanResult, d: dict[str, Any]) -> None:
                         f"Issuer uses http (not https): {iss}. The draft requires "
                         f"https; an http issuer is trivially spoofable in transit.",
                         {"issuer": iss}))
-    else:
+    elif u.scheme == "https" and u.hostname:
         res.add(Finding("C10", "https issuer", "high", "pass",
                         f"Issuer is https: {iss}", {"issuer": iss}))
+    else:
+        res.add(Finding("C10", "issuer is not an https URL", "high", "fail",
+                        f"Issuer {iss!r} is not a valid https URL. The draft requires "
+                        f"an https issuer identifier.", {"issuer": iss}))
 
 
 def _check_algs(res: ScanResult, d: dict[str, Any]) -> None:
@@ -379,8 +411,11 @@ def _check_as_endpoints(res: ScanResult, d: dict[str, Any]) -> None:
         res.add(Finding("C9", "token endpoint", "info", "info",
                         f"Grants are redeemed at {te}{note}. This is the target for "
                         f"any authorized active test.", {"token_endpoint": te}))
-    methods = d.get("token_endpoint_auth_methods_supported") or []
-    if "none" in methods:
+    methods = d.get("token_endpoint_auth_methods_supported")
+    if methods is not None and not isinstance(methods, list):
+        res.add(_malformed("token_endpoint_auth_methods_supported", methods, "a list of strings"))
+        return
+    if methods and "none" in methods:
         res.add(Finding("C6", "public clients accepted", "info", "info",
                         "token_endpoint_auth_methods_supported includes 'none'. "
                         "Expected for WAG (no client auth by design), and it means a "
@@ -418,10 +453,16 @@ def _check_jwks(res: ScanResult, d: dict[str, Any]) -> None:
                             "Issuer discovery advertises no jwks_uri, so verifiers "
                             "have no published way to pin its keys.", {}))
         return
+    if not isinstance(jwks_uri, str):
+        res.add(Finding("C10", "malformed jwks_uri", "high", "fail",
+                        f"jwks_uri is {jwks_uri!r}, not a URL, so verifiers have no "
+                        f"usable way to fetch the issuer's keys.", {"value": repr(jwks_uri)[:200]}))
+        return
     res.jwks_url = jwks_uri
+    before = len(res.findings)   # findings from here on belong to this JWKS check
     # Flag a JWKS hosted on a different registrable domain than the issuer.
     iss_host = _parse(str(d.get("issuer", ""))).hostname or ""
-    jwks_host = _parse(str(jwks_uri)).hostname or ""
+    jwks_host = _parse(jwks_uri).hostname or ""
     if iss_host and jwks_host and not _same_site(iss_host, jwks_host):
         res.add(Finding("C2", "JWKS on a foreign host", "high", "warn",
                         f"jwks_uri host ({jwks_host}) differs from issuer host "
@@ -456,6 +497,11 @@ def _check_jwks(res: ScanResult, d: dict[str, Any]) -> None:
 
     multi = len(keys) > 1
     for i, k in enumerate(keys):
+        if not isinstance(k, dict):
+            res.add(Finding("C10", "malformed JWKS entry", "medium", "warn",
+                            f"Key #{i} is {k!r}, not a JSON object. It was skipped.",
+                            {"index": i}))
+            continue
         kty = k.get("kty")
         kid = k.get("kid")
         if kty == "oct":
@@ -464,8 +510,15 @@ def _check_jwks(res: ScanResult, d: dict[str, Any]) -> None:
                             f"shared secret published as a verification key is an "
                             f"alg-confusion forgery primitive.", {"kid": kid}))
         if kty == "RSA" and "n" in k:
-            bits = _rsa_modulus_bits(k["n"])
-            if bits and bits < 2048:
+            try:
+                bits = _rsa_modulus_bits(k["n"]) if isinstance(k["n"], str) else None
+            except ValueError:  # bad base64 (binascii.Error is a ValueError)
+                bits = None
+            if not bits:
+                res.add(Finding("C10", "malformed JWKS entry", "medium", "warn",
+                                f"Key #{i} has an RSA modulus that cannot be decoded.",
+                                {"index": i, "kid": kid}))
+            elif bits < 2048:
                 res.add(Finding("C10", "weak RSA key", "high", "fail",
                                 f"Key #{i} is RSA-{bits} (<2048).", {"kid": kid, "bits": bits}))
         if multi and not kid:
@@ -473,20 +526,36 @@ def _check_jwks(res: ScanResult, d: dict[str, Any]) -> None:
                             f"Key #{i} has no kid though the JWKS has {len(keys)} keys. "
                             f"Ambiguous key selection is a parsing-quirk lead.", {"index": i}))
         alg = k.get("alg")
-        if alg in checks.SYMMETRIC_OR_NONE:
+        if alg is not None and not isinstance(alg, str):
+            res.add(Finding("C10", "malformed JWKS entry", "medium", "warn",
+                            f"Key #{i} has alg {alg!r}, not a string.", {"index": i, "kid": kid}))
+        elif alg in checks.SYMMETRIC_OR_NONE:
             res.add(Finding("C2", "key tagged with weak alg", "high", "warn",
                             f"Key #{i} advertises alg {alg}.", {"kid": kid, "alg": alg}))
 
-    if not any(f.check_id == "C2" and f.status in ("fail", "warn") for f in res.findings):
+    # Judge only what this JWKS check found, not unrelated earlier findings.
+    if not any(f.status in ("fail", "warn") for f in res.findings[before:]):
         res.add(Finding("C10", "JWKS looks sane", "high", "pass",
                         f"JWKS reachable with {len(keys)} asymmetric key(s), kids present.",
                         {"jwks_uri": jwks_uri, "key_count": len(keys)}))
 
 
+# Second-level labels that ccTLDs commonly use as public suffixes (co.uk, com.au,
+# ac.jp, ...). Not a full public-suffix list, which would need a dependency, but
+# it stops issuer.co.uk and keys.co.uk from counting as one site.
+_SECOND_LEVEL_SUFFIXES = {"co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go", "gob", "mil"}
+
+
+def _site(host: str) -> list[str]:
+    labels = host.lower().rstrip(".").split(".")
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL_SUFFIXES:
+        return labels[-3:]
+    return labels[-2:]
+
+
 def _same_site(a: str, b: str) -> bool:
-    """Crude registrable-domain compare: same last two labels."""
-    pa, pb = a.lower().split("."), b.lower().split(".")
-    return pa[-2:] == pb[-2:]
+    """Approximate registrable-domain compare (see _SECOND_LEVEL_SUFFIXES)."""
+    return _site(a) == _site(b)
 
 
 def _note_active_only(res: ScanResult) -> None:

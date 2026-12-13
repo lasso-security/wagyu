@@ -26,7 +26,8 @@ def test_banner_only_for_a_person_at_a_terminal(monkeypatch):
     assert not banner.wanted(_Tty())
 
 
-def test_bare_wagyu_prints_banner_and_help(capsys):
+def test_bare_wagyu_prints_banner_and_help(capsys, monkeypatch):
+    monkeypatch.delenv("WAGYU_NO_BANNER", raising=False)
     assert cli.main([]) == 0
     out = capsys.readouterr().out
     assert "A WAG Scanner" in out and "usage: wagyu" in out

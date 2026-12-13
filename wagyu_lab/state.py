@@ -19,7 +19,11 @@ class StateError(Exception):
 def _signer(state_dir: Path, filename: str, kid: str) -> Signer:
     path = state_dir / filename
     if path.exists():
-        return Signer.load(path, kid)
+        try:
+            return Signer.load(path, kid)
+        except (ValueError, TypeError) as e:
+            raise StateError(f"{path} is not a valid EC P-256 private key ({e}). "
+                             f"Delete it to generate a new key.") from e
     s = Signer.generate(kid)
     s.save(path)
     return s
