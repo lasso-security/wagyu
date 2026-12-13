@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+# "wagyu" is taken on PyPI, so the package is wagyu-scanner. The commands are wagyu and wagyu-lab.
+name = "wagyu-scanner"
+dynamic = ["version"]
+description = "Security scanner for Workload Authorization Grant (WAG) authorization servers, with a deliberately vulnerable training lab."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["cryptography>=41"]
+keywords = ["security", "oauth", "jwt", "wag", "mcp", "scanner", "ai-agents"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.scripts]
+wagyu = "wagyu.cli:main"
+wagyu-lab = "wagyu_lab.__main__:main"
+
+[tool.setuptools]
+packages = ["wagyu", "wagyu_lab"]
+
+[tool.setuptools.dynamic]
+version = {attr = "wagyu.__version__"}
+
+[tool.setuptools.exclude-package-data]
+# Logo and diagram sources live next to the code; keep them out of the installed package.
+wagyu = ["icon", "*.webp", "*.png"]
