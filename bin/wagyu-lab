@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Run wagyu-lab straight from a clone, no install: bin/wagyu-lab ... (also works through a symlink on PATH)."""
+import os
+import runpy
+import sys
+
+# scanner/ is the folder above bin/, found through any symlink.
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, root)
+sys.argv[0] = "wagyu-lab"
+runpy.run_module("wagyu_lab", run_name="__main__", alter_sys=True)
