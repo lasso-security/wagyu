@@ -639,3 +639,19 @@ def test_cli_keygen_unwritable_folder_is_one_line(tmp_path, capsys):
     rc = cli.main(["--no-banner", "keygen", "--out", str(tmp_path / "file" / "k.pem")])
     err = capsys.readouterr().err
     assert rc == 2 and "cannot write" in err and "Traceback" not in err
+
+
+@pytest.mark.parametrize("flags", [
+    ["--key", "k.pem"],
+    ["--peer-key", "k.pem", "--peer-issuer", "https://peer.example", "--victim-subject", "wimse://v"],
+])
+def test_cli_unsupported_key_algorithm_is_one_line(flags, monkeypatch, capsys):
+    from cryptography.exceptions import UnsupportedAlgorithm
+
+    def refuse(*a, **k):
+        raise UnsupportedAlgorithm("Curve 1.3.132.0.6 is not supported")
+
+    monkeypatch.setattr(forge.Signer, "load", refuse)
+    rc = cli.main(["--no-banner", "forge", *flags])
+    err = capsys.readouterr().err
+    assert rc == 2 and "cannot load k.pem" in err and "not supported" in err

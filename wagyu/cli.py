@@ -41,6 +41,7 @@ def _cmd_passive(args: argparse.Namespace) -> int:
 
 def _signer(args: argparse.Namespace):
     from . import forge as forge_mod
+    from cryptography.exceptions import UnsupportedAlgorithm
     if getattr(args, "key", None):
         try:
             return forge_mod.Signer.load(args.key)
@@ -50,7 +51,7 @@ def _signer(args: argparse.Namespace):
                 hint = (" (the lab writes its keys to .lab/ in the folder you start "
                         "wagyu-lab from: run wagyu from that folder, or pass the full path)")
             raise _BadOnly(f"--key: {args.key} not found{hint}") from None
-        except (OSError, ValueError, TypeError) as e:
+        except (OSError, ValueError, TypeError, UnsupportedAlgorithm) as e:
             raise _BadOnly(f"--key: cannot load {args.key}: {e}") from None
     return None
 
@@ -65,9 +66,10 @@ def _peer(args: argparse.Namespace):
     if not all(given):
         raise _BadOnly("--peer-key, --peer-issuer and --victim-subject go together "
                        "(the second platform's key, its issuer, and the agent id to claim)")
+    from cryptography.exceptions import UnsupportedAlgorithm
     try:
         peer = forge_mod.Signer.load(args.peer_key, args.peer_kid)
-    except (OSError, ValueError, TypeError) as e:
+    except (OSError, ValueError, TypeError, UnsupportedAlgorithm) as e:
         raise _BadOnly(f"--peer-key: cannot load {args.peer_key}: {e}") from None
     if args.peer_issuer == args.issuer:
         raise _BadOnly("--peer-issuer must differ from --issuer: the test needs two platforms")
