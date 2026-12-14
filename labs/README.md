@@ -10,11 +10,13 @@ It refuses to bind anything but loopback (`127.0.0.1`, `::1`, `localhost`). Do n
 
 ## Start
 
-From the `scanner/` directory:
+From the repository root:
 
 ```
 python3 -m wagyu_lab
 ```
+
+The lab keeps its keys and flags in `.lab/` under the folder you start it from. Run your scans from the same folder, so paths like `.lab/platform.pem` resolve.
 
 It prints the banner, then `READY http://127.0.0.1:8765`. Open that URL (or `curl` it) for an index of labs, their issuers and token endpoints. Options: `--port`, `--state-dir` (default `.lab`).
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 
 from . import __version__, banner, checks
 from . import passive as passive_mod
@@ -41,7 +42,16 @@ def _cmd_passive(args: argparse.Namespace) -> int:
 def _signer(args: argparse.Namespace):
     from . import forge as forge_mod
     if getattr(args, "key", None):
-        return forge_mod.Signer.load(args.key)
+        try:
+            return forge_mod.Signer.load(args.key)
+        except FileNotFoundError:
+            hint = ""
+            if Path(args.key).parts[:1] == (".lab",):
+                hint = (" (the lab writes its keys to .lab/ in the folder you start "
+                        "wagyu-lab from: run wagyu from that folder, or pass the full path)")
+            raise _BadOnly(f"--key: {args.key} not found{hint}") from None
+        except (OSError, ValueError, TypeError) as e:
+            raise _BadOnly(f"--key: cannot load {args.key}: {e}") from None
     return None
 
 
@@ -93,7 +103,13 @@ def _check_order(cid: str):
 
 def _cmd_keygen(args: argparse.Namespace) -> int:
     from . import forge as forge_mod
-    jwk_path = forge_mod.Signer.generate().save(args.out)
+    try:
+        # The README's .keys/ folder usually does not exist yet. 0700: it holds a private key.
+        Path(args.out).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        jwk_path = forge_mod.Signer.generate().save(args.out)
+    except OSError as e:
+        print(f"wagyu: cannot write {args.out}: {e.strerror or e}", file=sys.stderr)
+        return 2
     print(f"private key: {args.out} (mode 600, keep it out of git)")
     print(f"public JWK:  {jwk_path}  <- register this as the issuer key at the target")
     return 0

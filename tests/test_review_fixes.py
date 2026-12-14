@@ -602,3 +602,40 @@ def test_slow_headers_hit_the_total_time_budget():
         stop.set()
         srv.close()
     assert time.monotonic() - start < 4
+
+
+def test_cli_missing_lab_key_is_one_line_with_hint(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    rc = cli.main(["--no-banner", "active", "http://127.0.0.1:1/token", "--key", ".lab/platform.pem"])
+    err = capsys.readouterr().err
+    assert rc == 2 and "Traceback" not in err and len(err.strip().splitlines()) == 1
+    assert ".lab/platform.pem not found" in err and "folder you start wagyu-lab from" in err
+
+
+def test_cli_missing_other_key_has_no_lab_hint(tmp_path, capsys):
+    rc = cli.main(["--no-banner", "forge", "--key", str(tmp_path / "nope.pem")])
+    err = capsys.readouterr().err
+    assert rc == 2 and "not found" in err and "wagyu-lab" not in err
+
+
+def test_cli_unreadable_key_is_one_line(tmp_path, capsys):
+    (tmp_path / "bad.pem").write_text("not a key")
+    rc = cli.main(["--no-banner", "forge", "--key", str(tmp_path / "bad.pem")])
+    err = capsys.readouterr().err
+    assert rc == 2 and "cannot load" in err and "Traceback" not in err
+
+
+def test_cli_keygen_creates_the_parent_folder(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["--no-banner", "keygen", "--out", ".keys/wagyu-key.pem"]) == 0
+    assert (tmp_path / ".keys" / "wagyu-key.pem").stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / ".keys" / "wagyu-key.pem.jwk.json").is_file()
+    assert (tmp_path / ".keys").stat().st_mode & 0o077 == 0
+    forge.Signer.load(tmp_path / ".keys" / "wagyu-key.pem")
+
+
+def test_cli_keygen_unwritable_folder_is_one_line(tmp_path, capsys):
+    (tmp_path / "file").write_text("x")
+    rc = cli.main(["--no-banner", "keygen", "--out", str(tmp_path / "file" / "k.pem")])
+    err = capsys.readouterr().err
+    assert rc == 2 and "cannot write" in err and "Traceback" not in err

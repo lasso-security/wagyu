@@ -129,7 +129,7 @@ grant. Treat its findings as leads, not proof.
 | Option | Meaning |
 |---|---|
 | `--role` | Treat the target as an `issuer` or an authorization server (`as`). Default: `auto`. |
-| `--allow-private` | Allow private and loopback addresses. Needed for internal servers and the lab. |
+| `--allow-private` | Allow private and loopback addresses. Needed for internal servers. Optional for the lab: without it, passive mode still scans `127.0.0.1` but also reports the lab's http issuer and authorization server as FAILs. |
 | `--json` | JSON output. |
 
 ### Active scan
